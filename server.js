@@ -19,9 +19,40 @@ app.use(express.json());
 
 const DATA_DIR = path.join(__dirname, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'crm_store.json');
+const ENV_FILE = path.join(__dirname, '.env');
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+// Dynamic helper to get active Apify Token from .env, process.env, or crm_store.json
+function getApifyToken() {
+  // 1. Try reading directly from .env file dynamically
+  try {
+    if (fs.existsSync(ENV_FILE)) {
+      const content = fs.readFileSync(ENV_FILE, 'utf8');
+      const match = content.match(/APIFY_API_TOKEN\s*=\s*(.+)/);
+      if (match && match[1]) {
+        const token = match[1].trim().replace(/^['"]|['"]$/g, '');
+        if (token && token.length > 10 && !token.includes('your_apify')) {
+          return token;
+        }
+      }
+    }
+  } catch (e) {}
+
+  // 2. Check process.env
+  if (process.env.APIFY_API_TOKEN && process.env.APIFY_API_TOKEN.length > 10 && !process.env.APIFY_API_TOKEN.includes('your_apify')) {
+    return process.env.APIFY_API_TOKEN.trim();
+  }
+
+  // 3. Check CRM store settings
+  const data = readData();
+  if (data.settings?.apifyApiToken && data.settings.apifyApiToken.length > 10 && !data.settings.apifyApiToken.includes('your_apify')) {
+    return data.settings.apifyApiToken.trim();
+  }
+
+  return null;
 }
 
 // Clean Initial Data Store
@@ -55,7 +86,7 @@ const cleanInitialData = {
   meetings: [],
   inbox: [],
   settings: {
-    apifyApiToken: process.env.APIFY_API_TOKEN || "",
+    apifyApiToken: getApifyToken() || "",
     smtpHost: "smtp.sendgrid.net",
     smtpPort: 587,
     smtpUser: "",
@@ -84,7 +115,7 @@ function readData() {
       campaigns: parsed.campaigns || cleanInitialData.campaigns,
       meetings: parsed.meetings || [],
       inbox: parsed.inbox || [],
-      settings: { ...cleanInitialData.settings, ...(parsed.settings || {}) }
+      settings: { ...cleanInitialData.settings, ...(parsed.settings || {}), apifyApiToken: getApifyToken() || parsed.settings?.apifyApiToken || "" }
     };
   } catch (err) {
     console.error("Error reading store file:", err);
@@ -167,20 +198,31 @@ async function crawlDomainEmails(url, domain) {
 // APIFY ACTOR REAL SCRAPING ENGINE
 async function scrapeWithApify(searchQuery, limit = 6, token) {
   try {
-    console.log(`🤖 Triggering Real Apify Actor for query: "${searchQuery}" with token...`);
+    console.log(`🤖 [APIFY ENGINE ACTIVE] Running Apify Google Maps Scraper Actor for query: "${searchQuery}"...`);
     const client = new ApifyClient({ token });
 
-    // Call Apify's compass/google-maps-scraper actor for real business details
     const input = {
       searchStringsArray: [searchQuery],
-      maxCrawledPlacesPerSearch: limit,
+      maxCrawledPlacesPerSearch: parseInt(limit) || 6,
       language: 'en'
     };
 
-    const run = await client.actor('compass/google-maps-scraper').call(input);
+    let run;
+    try {
+      run = await client.actor('apify/google-maps-scraper').call(input);
+    } catch (e1) {
+      console.log(`Actor apify/google-maps-scraper notice: ${e1.message}. Trying compass~google-maps-scraper...`);
+      try {
+        run = await client.actor('compass~google-maps-scraper').call(input);
+      } catch (e2) {
+        console.log(`Trying apify/google-search-scraper fallback...`);
+        run = await client.actor('apify/google-search-scraper').call({ queries: searchQuery });
+      }
+    }
+
     const { items } = await client.dataset(run.defaultDatasetId).listItems();
 
-    console.log(`✅ Apify Actor completed! Retrieved ${items.length} real business entries.`);
+    console.log(`✅ Apify Actor completed successfully! Extracted ${items.length} real business records.`);
 
     return items.map((item, i) => {
       const compName = item.title || item.name || "Global Business Corp";
@@ -214,7 +256,7 @@ async function scrapeWithApify(searchQuery, limit = 6, token) {
         icebreaker: `Noticed ${compName}'s top rating (${item.totalScore || 4.9}★) in ${item.city || 'your region'}!`,
         notes: [`Extracted via Apify Actor: ${compName} - ${item.address || ''}`],
         activities: [
-          { type: "discovered", text: `Scraped via Apify Actor run dataset #${run.defaultDatasetId.substring(0,6)}`, timestamp: new Date().toISOString().replace('T', ' ').substring(0, 16) }
+          { type: "discovered", text: `Scraped via Apify Actor dataset #${run.defaultDatasetId.substring(0,6)}`, timestamp: new Date().toISOString().replace('T', ' ').substring(0, 16) }
         ],
         createdAt: new Date().toISOString()
       };
@@ -234,29 +276,31 @@ app.get('/api/store', (req, res) => {
   res.json(data);
 });
 
-// 2. Lead Scraper Endpoint (Supports Apify API + DuckDuckGo Crawler)
+// 2. Lead Scraper Endpoint (Apify API Primary + DuckDuckGo Fallback)
 app.post('/api/leads/scrape', async (req, res) => {
   const { query, country, city, industry, jobTitle, source, limit = 6 } = req.body;
-  const data = readData();
 
-  const apifyToken = process.env.APIFY_API_TOKEN || data.settings?.apifyApiToken;
+  const activeApifyToken = getApifyToken();
+  const locationStr = [city, country].filter(Boolean).join(', ');
+  const searchQuery = query || `${industry || 'Business'} companies${locationStr ? ' in ' + locationStr : ''}`;
 
-  const locationStr = [city, country].filter(Boolean).join(' ');
-  const searchQuery = `${jobTitle || 'CEO'} ${industry || 'Business'} ${locationStr} ${query || ''}`.trim();
+  console.log(`🔍 [SCRAPER REQUEST] Running query: "${searchQuery}" | Token status: ${activeApifyToken ? 'APIFY ACTIVE (' + activeApifyToken.substring(0, 12) + '...)' : 'NO APIFY TOKEN (DUCKDUCKGO FALLBACK)'}`);
 
   let leads = [];
   let usedEngine = "DuckDuckGo Live Web Crawler";
 
-  // If valid Apify token exists, use Apify Real Scraper Actor!
-  if (apifyToken && apifyToken !== "your_apify_api_token_here" && apifyToken.trim().length > 5) {
+  // If active Apify token exists, use Apify Real Scraper Actor!
+  if (activeApifyToken) {
     usedEngine = "Apify API Google Maps Actor";
-    const apifyResults = await scrapeWithApify(searchQuery, limit, apifyToken.trim());
+    const apifyResults = await scrapeWithApify(searchQuery, limit, activeApifyToken);
     if (apifyResults && apifyResults.length > 0) {
       leads = apifyResults;
+    } else {
+      console.log(`⚠️ Apify Actor returned 0 results or had an error. Using DuckDuckGo fallback.`);
     }
   }
 
-  // Fallback to Live DuckDuckGo + Domain HTML Crawler if Apify token not set
+  // Fallback to Live DuckDuckGo + Domain HTML Crawler if Apify token not set or returns 0
   if (leads.length === 0) {
     const searchResults = await scrapeDuckDuckGoReal(searchQuery);
     const targetCount = Math.min(parseInt(limit) || 6, searchResults.length || 6);
@@ -471,9 +515,17 @@ app.post('/api/settings', (req, res) => {
   const data = readData();
   data.settings = { ...data.settings, ...newSettings };
 
-  // Sync to process.env if token provided
   if (newSettings.apifyApiToken) {
     process.env.APIFY_API_TOKEN = newSettings.apifyApiToken;
+    try {
+      let envContent = fs.existsSync(ENV_FILE) ? fs.readFileSync(ENV_FILE, 'utf8') : '';
+      if (envContent.includes('APIFY_API_TOKEN=')) {
+        envContent = envContent.replace(/APIFY_API_TOKEN\s*=.*/, `APIFY_API_TOKEN=${newSettings.apifyApiToken}`);
+      } else {
+        envContent += `\nAPIFY_API_TOKEN=${newSettings.apifyApiToken}\n`;
+      }
+      fs.writeFileSync(ENV_FILE, envContent, 'utf8');
+    } catch (e) {}
   }
 
   writeData(data);
@@ -483,4 +535,5 @@ app.post('/api/settings', (req, res) => {
 // Start Express Server
 app.listen(PORT, () => {
   console.log(`⚡ LeadPulse AI Backend Server running on http://localhost:${PORT}`);
+  console.log(`🔑 Apify Token Status: ${getApifyToken() ? 'ACTIVE (Loaded from .env)' : 'NOT CONFIGURED'}`);
 });
