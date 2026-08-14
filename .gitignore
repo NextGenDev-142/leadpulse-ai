@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Production build output
+dist/
+build/
+
+# Data store & local states
+data/*.json
+!data/.gitkeep
+
+# Environment variables & keys
+.env
+.env.local
+
+# Logs
+*.log
+npm-debug.log*
+
+# System / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
